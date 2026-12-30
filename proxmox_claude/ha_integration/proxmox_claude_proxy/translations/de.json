@@ -1,0 +1,8 @@
+{
+  "config": {
+    "abort": {
+      "addon_missing": "Die App hat ihre Einstellungen noch nicht geliefert. App starten und nochmal versuchen.",
+      "single_instance_allowed": "Ist schon eingerichtet."
+    }
+  }
+}

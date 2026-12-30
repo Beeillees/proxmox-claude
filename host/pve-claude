@@ -1,0 +1,601 @@
+#!/usr/bin/python3 -I
+"""pve-claude: Türsteher auf dem Proxmox.
+
+Claude kommt per SSH nur an dieses Programm (fester Befehl in authorized_keys) und kann nur, was in TOOLS steht.
+Es gibt bewusst nichts zum Löschen, keine Befehle auf dem Proxmox selbst und nichts für Netzwerk, Benutzer
+oder Firewall. Geschützt ist jede VM und jeder Container, den Bruno nicht freigegeben hat.
+
+Für Bruno:  pve-claude status | aus | an | frei NR | sperren NR | log
+"""
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import uuid
+
+BASE = os.environ.get("PVE_CLAUDE_TEST_ROOT", "") if os.environ.get("PVE_CLAUDE_TEST") == "1" else ""
+CONFIG = f"{BASE}/etc/pve-claude/config.json"
+LOG = f"{BASE}/var/log/pve-claude.log"
+JOBS = f"{BASE}/var/lib/pve-claude/jobs"
+LOCK = f"{BASE}/run/pve-claude.lock"
+if not BASE:
+    os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+os.environ["LC_ALL"] = "C.UTF-8"
+
+VERSION = "1.0.0"
+NODE = "/nodes/localhost"
+WAIT = 45                 # so lange wartet ein Aufruf, danach läuft der Auftrag im Hintergrund weiter
+MAX_OUTPUT = 30_000
+KEEP_SNAPSHOTS = 3
+GB = 2**30
+
+
+class Refused(Exception):
+    """Verständliche Absage an Claude."""
+
+
+# --- Kleinkram ----------------------------------------------------------------
+
+def load_config():
+    try:
+        with open(CONFIG, encoding="utf-8") as f:
+            data = json.load(f)
+        return {"aus": data["aus"] is True, "frei": [int(x) for x in data["frei"]]}
+    except FileNotFoundError:
+        return {"aus": False, "frei": []}
+    except (ValueError, KeyError, TypeError):
+        return {"aus": True, "frei": []}      # kaputte Datei: lieber zu als offen
+
+
+def save_config(data):
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    with open(CONFIG + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(CONFIG + ".tmp", CONFIG)
+
+
+def redact(text):
+    text = re.sub(r"\b\d{6,}:[\w-]{30,}", "<token>", text)
+    return re.sub(r"(?i)((?:passwor[dt]|secret|token|api[_-]?key)\s*[=:]\s*)\S+", r"\1<verdeckt>", text)
+
+
+def cut(text, limit=MAX_OUTPUT):
+    return text if len(text) <= limit else "… (gekürzt)\n" + text[-limit:]
+
+
+def audit(line):
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    fd = os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
+        f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {redact(' '.join(line.split()))[:1500]}\n")
+
+
+def run(*cmd, timeout=600, stdin=None, check=True):
+    """Startet ein Programm ohne Shell. Argumente können also nichts anderes auslösen."""
+    try:
+        p = subprocess.run([str(c) for c in cmd], input=stdin, stdin=subprocess.DEVNULL if stdin is None else None,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout, check=False,
+                           encoding="utf-8", errors="replace")
+    except subprocess.TimeoutExpired:
+        raise Refused(f"Nach {timeout} s abgebrochen: {cmd[0]}") from None
+    if check and p.returncode:
+        raise Refused(cut(redact(p.stdout.strip()), 3000) or f"{cmd[0]} endete mit Fehler {p.returncode}")
+    return p if not check else p.stdout
+
+
+def api(path, **params):
+    extra = [x for k, v in params.items() for x in (f"--{k}", v)]
+    p = subprocess.run(["pvesh", "get", path, *map(str, extra), "--output-format", "json"], stdin=subprocess.DEVNULL,
+                       capture_output=True, timeout=60, check=False, encoding="utf-8")
+    if p.returncode:
+        raise Refused(p.stderr.strip()[-800:] or f"Proxmox antwortet nicht auf {path}")
+    return json.loads(p.stdout or "null")
+
+
+def gb(n):
+    return round((n or 0) / GB, 1)
+
+
+def number(value, low, high, name):
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise Refused(f"{name}: erlaubt ist eine ganze Zahl von {low} bis {high}.")
+    return value
+
+
+def text(value, pattern, name):
+    if not isinstance(value, str) or not re.fullmatch(pattern, value):
+        raise Refused(f"{name} hat ein ungültiges Format.")
+    return value
+
+
+NAME = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38}[a-zA-Z0-9])?"
+
+
+class Guest:
+    """Eine VM oder ein Container."""
+    def __init__(self, nr):
+        self.nr = number(nr, 100, 999_999_999, "nr")
+        row = next((g for g in api("/cluster/resources", type="vm") if g.get("vmid") == self.nr), None)
+        if row is None or row.get("template"):
+            raise Refused(f"Es gibt keine VM und keinen Container mit der Nummer {self.nr}.")
+        self.row, self.name = row, row.get("name", "")
+        self.ct = row["type"] == "lxc"
+        self.running = row.get("status") == "running"
+        self.free = self.ct and self.nr in load_config()["frei"]
+        self.cmd = "pct" if self.ct else "qm"
+        self.path = f"{NODE}/{'lxc' if self.ct else 'qemu'}/{self.nr}"
+
+    def config(self):
+        hidden = ("cipassword", "sshkeys", "digest")
+        return {k: v for k, v in api(f"{self.path}/config").items() if k not in hidden}
+
+    def need_ct(self, running=True):
+        if not self.ct:
+            raise Refused(f"{self.name} ist eine VM. Das geht nur bei Containern.")
+        if running and not self.running:
+            raise Refused(f"{self.name} läuft gerade nicht.")
+
+    def need_free(self):
+        self.need_ct(running=False)
+        if not self.free:
+            raise Refused(f"{self.name} ({self.nr}) ist geschützt. Bruno kann ihn in der Proxmox-Shell freigeben: "
+                          f"pve-claude frei {self.nr}")
+
+    def inside(self, *cmd, timeout=600, stdin=None, check=True):
+        return run("pct", "exec", self.nr, "--", *cmd, timeout=timeout, stdin=stdin, check=check)
+
+    def pending(self):
+        """Änderungen, die erst nach einem Neustart gelten."""
+        return {p["key"]: p["pending"] for p in api(f"{self.path}/pending") if "pending" in p}
+
+
+# --- Lesen --------------------------------------------------------------------
+
+def uebersicht():
+    node = api(f"{NODE}/status")
+    frei = load_config()["frei"]
+    guests = []
+    for g in sorted(api("/cluster/resources", type="vm"), key=lambda g: g["vmid"]):
+        on = g.get("status") == "running"
+        guests.append({
+            "nr": g["vmid"], "name": g.get("name"), "art": "Container" if g["type"] == "lxc" else "VM",
+            "laeuft": on, "kerne": g.get("maxcpu"), "cpu_prozent": round(g.get("cpu", 0) * 100, 1) if on else None,
+            "ram_gb": gb(g.get("mem")) if on else None, "ram_max_gb": gb(g.get("maxmem")),
+            "platte_gb": gb(g.get("disk")) or None, "platte_max_gb": gb(g.get("maxdisk")),
+            "laeuft_seit_h": round(g.get("uptime", 0) / 3600, 1) if on else None,
+            "frei_fuer_claude": g["type"] == "lxc" and g["vmid"] in frei})
+    return {
+        "proxmox": {"version": node.get("pveversion"), "kernel": node.get("current-kernel", {}).get("release"),
+                    "kerne": node.get("cpuinfo", {}).get("cpus"), "cpu_prozent": round(node.get("cpu", 0) * 100, 1),
+                    "ram_gb": gb(node["memory"]["used"]), "ram_max_gb": gb(node["memory"]["total"]),
+                    "laeuft_seit_h": round(node.get("uptime", 0) / 3600, 1)},
+        "speicher": [{"name": s["storage"], "belegt_gb": gb(s.get("used")), "gesamt_gb": gb(s.get("total")),
+                      "frei_gb": gb(s.get("avail")), "inhalt": s.get("content")}
+                     for s in api(f"{NODE}/storage") if s.get("active")],
+        "gaeste": guests, "tuersteher": VERSION}
+
+
+def details(nr):
+    g = Guest(nr)
+    return {"nr": g.nr, "name": g.name, "art": "Container" if g.ct else "VM", "laeuft": g.running,
+            "frei_fuer_claude": g.free, "einstellungen": g.config(), "wartet_auf_neustart": g.pending(),
+            "snapshots": [{"name": s["name"], "zeit": stamp(s.get("snaptime")), "notiz": s.get("description", "")}
+                          for s in api(f"{g.path}/snapshot") if s["name"] != "current"]}
+
+
+def stamp(ts):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else None
+
+
+def protokoll(nr=None, dienst=None, zeilen=100):
+    lines = number(zeilen, 1, 500, "zeilen")
+    unit = ["-u", text(dienst, r"[\w@.:-]{1,80}", "dienst")] if dienst else []
+    if unit and unit[1].startswith("-"):
+        raise Refused("dienst hat ein ungültiges Format.")
+    base = ["journalctl", "--no-pager", "-o", "short-iso", "-n", lines, *unit]
+    if nr is None:
+        return {"zeilen": cut(redact(run(*base, *([] if unit else ["-p", "warning"]), timeout=30)))}
+    g = Guest(nr)
+    g.need_ct()
+    return {"zeilen": cut(redact(g.inside(*base, timeout=30)))}
+
+
+def backups():
+    out = []
+    for s in api(f"{NODE}/storage"):
+        if s.get("active") and "backup" in s.get("content", ""):
+            out += [{"nr": b.get("vmid"), "zeit": stamp(b.get("ctime")), "groesse_gb": gb(b.get("size")),
+                     "speicher": s["storage"], "notiz": b.get("notes", "")}
+                    for b in api(f"{NODE}/storage/{s['storage']}/content", content="backup")]
+    jobs = [{k: j.get(k) for k in ("id", "schedule", "storage", "all", "vmid", "exclude", "enabled", "prune-backups")}
+            for j in api("/cluster/backup")]
+    return {"backups": sorted(out, key=lambda b: b["zeit"] or "", reverse=True)[:60], "auftraege": jobs}
+
+
+def verlauf(zeilen=50):
+    number(zeilen, 1, 300, "zeilen")
+    try:
+        with open(LOG, encoding="utf-8") as f:
+            return {"zeilen": [x.rstrip("\n") for x in f.readlines()[-zeilen:]]}
+    except FileNotFoundError:
+        return {"zeilen": []}
+
+
+def auftrag(id):
+    path = os.path.join(JOBS, text(id, r"[0-9a-f]{12}", "id"))
+    try:
+        with open(path + ".json", encoding="utf-8") as f:
+            job = json.load(f)
+    except FileNotFoundError:
+        raise Refused("Diesen Auftrag gibt es nicht (mehr).") from None
+    if job["status"] == "läuft" and not alive(job.get("pid")):
+        job["status"] = "abgebrochen"
+    if job["status"] != "fertig" and os.path.exists(path + ".log"):
+        with open(path + ".log", encoding="utf-8", errors="replace") as f:
+            job["ausgabe"] = cut(redact(f.read()), 4000)
+    job.pop("pid", None)
+    return job
+
+
+def alive(pid):
+    try:
+        with open(f"/proc/{int(pid)}/stat", encoding="utf-8") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+# --- Ändern (läuft als Auftrag) -------------------------------------------------
+
+def say(message):
+    print(time.strftime("%H:%M:%S"), message, flush=True)
+
+
+def einstellen(nr, ram_mb=None, swap_mb=None, kerne=None, platte_plus_gb=None, autostart=None, name=None,
+               startreihenfolge=None, startpause_s=None, cpu_limit=None, notiz=None):
+    g = Guest(nr)
+    before, node, args = g.config(), api(f"{NODE}/status"), []
+    warnings = []
+    total_mb = node["memory"]["total"] // 2**20
+    if ram_mb is not None:
+        number(ram_mb, 128 if g.ct else 512, total_mb - 1024, "ram_mb")
+        used = g.row.get("mem", 0) // 2**20
+        if g.ct and g.running and ram_mb < used * 1.15:
+            raise Refused(f"{g.name} nutzt gerade {used} MB. Mit {ram_mb} MB würde er abstürzen.")
+        args += ["--memory", ram_mb]
+        others = sum(x.get("maxmem", 0) for x in api("/cluster/resources", type="vm")
+                     if x["vmid"] != g.nr and x.get("status") == "running") // 2**20
+        if others + ram_mb > total_mb - 1024:
+            warnings.append(f"Zusammen sind jetzt {others + ram_mb} MB vergeben, der Rechner hat {total_mb} MB. "
+                            "Das geht, solange nicht alle gleichzeitig viel brauchen.")
+    if swap_mb is not None:
+        g.need_ct(running=False)
+        args += ["--swap", number(swap_mb, 0, 8192, "swap_mb")]
+    if kerne is not None:
+        args += ["--cores", number(kerne, 1, node["cpuinfo"]["cpus"], "kerne")]
+    if cpu_limit is not None:
+        args += ["--cpulimit", number(cpu_limit, 0, node["cpuinfo"]["cpus"], "cpu_limit")]
+    if autostart is not None:
+        if not isinstance(autostart, bool):
+            raise Refused("autostart ist ja oder nein.")
+        args += ["--onboot", int(autostart)]
+    if name is not None:
+        args += ["--hostname" if g.ct else "--name", text(name, NAME, "name")]
+    if startreihenfolge is not None or startpause_s is not None:
+        parts = dict(p.split("=", 1) for p in before.get("startup", "").split(",") if "=" in p)
+        if startreihenfolge is not None:
+            parts["order"] = number(startreihenfolge, 0, 100, "startreihenfolge")
+        if startpause_s is not None:
+            parts["up"] = number(startpause_s, 0, 600, "startpause_s")
+        args += ["--startup", ",".join(f"{k}={v}" for k, v in parts.items())]
+    if notiz is not None:
+        args += ["--description", text(notiz, r"[^\x00]{0,2000}", "notiz")]
+    if platte_plus_gb is not None:
+        number(platte_plus_gb, 1, 500, "platte_plus_gb")
+        disk = "rootfs" if g.ct else boot_disk(before)
+        storage = before[disk].split(":", 1)[0]
+        info = next((s for s in api(f"{NODE}/storage") if s["storage"] == storage), {})
+        if info.get("avail", 0) < (platte_plus_gb + 10) * GB:
+            raise Refused(f"Auf {storage} sind nur noch {gb(info.get('avail'))} GB frei. 10 GB sollen übrig bleiben.")
+    elif not args:
+        raise Refused("Es wurde nichts zum Ändern angegeben.")
+    if args:
+        run(g.cmd, "set", g.nr, *args)
+        say("Einstellungen gesetzt")
+    if platte_plus_gb is not None:
+        run(g.cmd, "resize", g.nr, disk, f"+{platte_plus_gb}G")
+        say(f"Platte um {platte_plus_gb} GB vergrößert")
+        if not g.ct:
+            warnings.append("Die VM sieht den neuen Platz eventuell erst nach einem Neustart.")
+    after = g.config()
+    changed = {k: {"vorher": before.get(k), "jetzt": after.get(k)}
+               for k in sorted(before.keys() | after.keys()) if before.get(k) != after.get(k)}
+    return {"geaendert": changed, "wartet_auf_neustart": g.pending(), "hinweise": warnings}
+
+
+def boot_disk(config):
+    order = re.search(r"order=([\w;]+)", config.get("boot", ""))
+    names = order.group(1).split(";") if order else ["scsi0", "virtio0", "sata0"]
+    for n in names:
+        if re.match(r"(scsi|virtio|sata|ide)\d+$", n) and n in config and "media=cdrom" not in config[n]:
+            return n
+    raise Refused("Die Systemplatte dieser VM ist nicht eindeutig.")
+
+
+def strom(nr, aktion):
+    g = Guest(nr)
+    if aktion not in ("start", "neustart", "herunterfahren"):
+        raise Refused("aktion ist start, neustart oder herunterfahren.")
+    if aktion == "herunterfahren" and not g.free:
+        raise Refused(f"{g.name} ist geschützt und darf nicht ausgeschaltet werden, ein Neustart ist erlaubt.")
+    if (aktion == "start") == g.running:
+        raise Refused(f"{g.name} läuft {'schon' if g.running else 'gerade nicht'}.")
+    verb = {"start": "start", "neustart": "reboot", "herunterfahren": "shutdown"}[aktion]
+    run(g.cmd, verb, g.nr, *([] if aktion == "start" else ["--timeout", 120]))
+    return {"status": api(f"{g.path}/status/current").get("status")}
+
+
+def make_snapshot(g, note):
+    name = time.strftime("claude-%Y%m%d-%H%M%S")
+    try:
+        run(g.cmd, "snapshot", g.nr, name, "--description", note)
+    except Refused as e:
+        raise Refused(f"Kein Snapshot möglich, deshalb wurde nichts geändert: {e}") from None
+    say(f"Snapshot {name}")
+    own = sorted(s["name"] for s in api(f"{g.path}/snapshot") if re.fullmatch(r"claude-\d{8}-\d{6}", s["name"]))
+    for old in own[:-KEEP_SNAPSHOTS]:
+        run(g.cmd, "delsnapshot", g.nr, old)
+        say(f"Alter eigener Snapshot {old} entfernt")
+    return name
+
+
+def snapshot(nr, notiz=""):
+    return {"snapshot": make_snapshot(Guest(nr), text(notiz, r"[^\x00]{0,300}", "notiz") or "von Claude")}
+
+
+def zuruecksetzen(nr, snapshot):
+    g = Guest(nr)
+    text(snapshot, r"claude-\d{8}-\d{6}", "snapshot")
+    if not g.free:
+        g.need_ct(running=False)
+        raise Refused(f"{g.name} ist geschützt. Bruno kann das selbst in der Proxmox-Shell machen: "
+                      f"pct stop {g.nr}; pct rollback {g.nr} {snapshot} --start 1")
+    if snapshot not in [s["name"] for s in api(f"{g.path}/snapshot")]:
+        raise Refused("Diesen Snapshot gibt es nicht.")
+    if g.running:
+        run("pct", "stop", g.nr)
+    run("pct", "rollback", g.nr, snapshot, "--start", 1)
+    return {"zurueck_auf": snapshot}
+
+
+def backup(nr):
+    g = Guest(nr)
+    options = [s for s in api(f"{NODE}/storage") if s.get("active") and "backup" in s.get("content", "")]
+    if not options:
+        raise Refused("Es gibt keinen Speicher für Backups.")
+    best = max(options, key=lambda s: s.get("avail", 0))
+    size = g.row.get("disk") or g.row.get("maxdisk", 0)
+    if best.get("avail", 0) < size + 5 * GB:
+        raise Refused(f"Auf {best['storage']} sind nur {gb(best.get('avail'))} GB frei, das reicht nicht sicher.")
+    # --remove 0: vorhandene Backups bleiben alle liegen
+    run("vzdump", g.nr, "--storage", best["storage"], "--mode", "snapshot", "--compress", "zstd", "--remove", 0,
+        "--notes-template", "von Claude, {{guestname}}", timeout=7200)
+    return {"speicher": best["storage"]}
+
+
+def aktualisieren(nr, teil="alles"):
+    g = Guest(nr)
+    g.need_ct()
+    if teil not in ("alles", "app", "debian"):
+        raise Refused("teil ist alles, app oder debian.")
+    script = f"/usr/local/bin/{text(g.name, NAME, 'name')}-update"
+    has_script = g.inside("test", "-x", script, check=False).returncode == 0
+    debian = g.inside("test", "-x", "/usr/bin/apt-get", check=False).returncode == 0
+    if teil == "app" and not has_script:
+        raise Refused(f"{g.name} hat kein eigenes Update-Programm ({script}).")
+    if not debian and not has_script:
+        raise Refused(f"{g.name} kann hier nicht aktualisiert werden.")
+    out = {"snapshot": make_snapshot(g, f"vor Update ({teil})")}
+    if teil != "app" and debian:
+        env = ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-q"]
+        g.inside(*env, "update")
+        log = g.inside(*env, "-y", "-o", "Dpkg::Options::=--force-confold", "upgrade", timeout=1800)
+        found = re.search(r"(\d+) upgraded, (\d+) newly installed", log)
+        out["debian"] = f"{found.group(1)} Pakete aktualisiert" if found else cut(log, 1500)
+        say(f"Debian: {out['debian']}")
+    if teil != "debian" and has_script:
+        out["app"] = cut(redact(g.inside(script, timeout=1800)).strip(), 3000)
+        say("App aktualisiert")
+    failed = g.inside("systemctl", "--failed", "--no-legend", "--plain", check=False).stdout.strip()
+    out["gestoerte_dienste"] = failed.splitlines()
+    return out
+
+
+def container_anlegen(name, kerne=1, ram_mb=512, swap_mb=512, platte_gb=8, autostart=True, notiz=""):
+    text(name, NAME, "name")
+    node = api(f"{NODE}/status")
+    number(kerne, 1, node["cpuinfo"]["cpus"], "kerne")
+    number(ram_mb, 128, min(8192, node["memory"]["total"] // 2**20 - 1024), "ram_mb")
+    number(swap_mb, 0, 8192, "swap_mb")
+    number(platte_gb, 2, 100, "platte_gb")
+    text(notiz, r"[^\x00]{0,2000}", "notiz")
+    if not isinstance(autostart, bool):
+        raise Refused("autostart ist ja oder nein.")
+    if any(g.get("name") == name for g in api("/cluster/resources", type="vm")):
+        raise Refused(f"{name} gibt es schon.")
+    stores = [s for s in api(f"{NODE}/storage") if s.get("active") and "rootdir" in s.get("content", "")]
+    if not stores or max(s.get("avail", 0) for s in stores) < (platte_gb + 10) * GB:
+        raise Refused("Dafür ist nicht genug Platz frei. 10 GB sollen übrig bleiben.")
+    store = max(stores, key=lambda s: s.get("avail", 0))["storage"]
+    run("pveam", "update", check=False)
+    names = re.findall(r"debian-13-standard_\S+_amd64\.tar\.\w+", run("pveam", "available", "--section", "system"))
+    if not names:
+        raise Refused("Keine Debian-13-Vorlage gefunden.")
+    say(f"Vorlage {names[-1]}")
+    run("pveam", "download", "local", names[-1])
+    nr = int(api("/cluster/nextid"))
+    run("pct", "create", nr, f"local:vztmpl/{names[-1]}", "--hostname", name, "--unprivileged", 1,
+        "--features", "nesting=1", "--cores", kerne, "--memory", ram_mb, "--swap", swap_mb,
+        "--rootfs", f"{store}:{platte_gb}", "--timezone", "host", "--onboot", int(autostart),
+        "--net0", "name=eth0,bridge=vmbr0,ip=dhcp", "--description", notiz or "von Claude angelegt", "--start", 1)
+    config = load_config()
+    config["frei"] = sorted({*config["frei"], nr})
+    save_config(config)
+    say(f"Container {nr} angelegt")
+    ip = ""
+    for _ in range(20):
+        ip = run("pct", "exec", nr, "--", "hostname", "-I", check=False).stdout.split()[:1]
+        if ip and re.fullmatch(r"[\d.]+", ip[0]):
+            break
+        time.sleep(1)
+    return {"nr": nr, "name": name, "ip": ip[0] if ip else None}
+
+
+def ausfuehren(nr, befehl, eingabe=None, zeitlimit_s=300):
+    g = Guest(nr)
+    g.need_free()
+    g.need_ct()
+    text(befehl, r"[^\x00]{1,20000}", "befehl")
+    if eingabe is not None:
+        text(eingabe, r"[^\x00]{0,500000}", "eingabe")
+    p = g.inside("bash", "-lc", befehl, timeout=number(zeitlimit_s, 1, 3600, "zeitlimit_s"), stdin=eingabe, check=False)
+    return {"rueckgabe": p.returncode, "ausgabe": cut(redact(p.stdout))}
+
+
+READ = {f.__name__: f for f in (uebersicht, details, protokoll, backups, verlauf, auftrag)}
+WRITE = {f.__name__: f for f in (einstellen, strom, snapshot, zuruecksetzen, backup, aktualisieren,
+                                 container_anlegen, ausfuehren)}
+
+
+# --- Aufrufe von Claude ---------------------------------------------------------
+
+def write_job(path, job):
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(job, f, ensure_ascii=False)
+    os.replace(path + ".tmp", path + ".json")
+
+
+def call(fn, args):
+    try:
+        return fn(**args)
+    except TypeError as e:
+        if "argument" in str(e):
+            raise Refused(f"Falsche Angaben: {e}") from None
+        raise
+
+
+def start_job(tool, args):
+    os.makedirs(JOBS, mode=0o700, exist_ok=True)
+    now = time.time()
+    for name in os.listdir(JOBS):       # nach zwei Wochen aufräumen
+        if now - os.path.getmtime(os.path.join(JOBS, name)) > 14 * 86400:
+            os.remove(os.path.join(JOBS, name))
+    job = uuid.uuid4().hex[:12]
+    path = os.path.join(JOBS, job)
+    write_job(path, {"id": job, "werkzeug": tool, "status": "läuft", "beginn": time.strftime("%F %T")})
+    with open(path + ".log", "wb") as out:
+        # eigene Sitzung: läuft weiter, auch wenn die Verbindung abreißt (z. B. Neustart der HA-VM)
+        p = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "--job", job], stdin=subprocess.PIPE,
+                             stdout=out, stderr=out, start_new_session=True)
+        p.stdin.write(json.dumps({"tool": tool, "args": args}).encode())
+        p.stdin.close()
+    end = time.monotonic() + WAIT
+    while time.monotonic() < end and p.poll() is None:
+        time.sleep(0.1)
+    result = auftrag(job)
+    if result["status"] == "läuft":
+        result["hinweis"] = "Läuft im Hintergrund weiter. Mit auftrag(id) nachsehen."
+    return result
+
+
+def job_main(job):
+    request = json.load(sys.stdin)
+    path = os.path.join(JOBS, job)
+    with open(path + ".json", encoding="utf-8") as f:
+        state = json.load(f)
+    state["pid"] = os.getpid()
+    write_job(path, state)
+    os.makedirs(os.path.dirname(LOCK), exist_ok=True)
+    try:
+        with open(LOCK, "w", encoding="utf-8") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                raise Refused("Es läuft noch ein anderer Auftrag. Bitte danach nochmal.") from None
+            state["ergebnis"] = call(WRITE[request["tool"]], request["args"])
+        state["status"] = "fertig"
+    except Refused as e:
+        state.update(status="fehler", fehler=str(e))
+    except Exception as e:
+        state.update(status="fehler", fehler=f"{type(e).__name__}: {e}")
+    state["ende"] = time.strftime("%F %T")
+    write_job(path, state)
+    audit(f"  {state['status']} {request['tool']} [{job}] {state.get('fehler', '')}")
+
+
+def rpc():
+    os.umask(0o077)
+    try:
+        request = json.loads(sys.stdin.buffer.read(1_000_000))
+        tool, args = request["tool"], request.get("args", {})
+        if not isinstance(tool, str) or not isinstance(args, dict):
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        return {"fehler": "Anfrage nicht verstanden."}
+    try:
+        if load_config()["aus"]:
+            raise Refused("Bruno hat den Zugang abgeschaltet (pve-claude an schaltet ihn wieder ein).")
+        if tool in READ:
+            return {"ergebnis": call(READ[tool], args)}
+        if tool in WRITE:
+            shown = {k: v if k != "eingabe" else f"<{len(str(v))} Zeichen>" for k, v in args.items()}
+            audit(f"{tool} {json.dumps(shown, ensure_ascii=False)}")
+            return {"ergebnis": start_job(tool, args)}
+        audit(f"ABGELEHNT unbekannt: {tool!r}")
+        raise Refused("Dieses Werkzeug gibt es nicht.")
+    except Refused as e:
+        return {"fehler": str(e)}
+    except Exception as e:
+        audit(f"FEHLER {tool}: {type(e).__name__}: {e}")
+        return {"fehler": f"{type(e).__name__}: {e}"}
+
+
+# --- Befehle für Bruno ----------------------------------------------------------
+
+def admin(argv):
+    config = load_config()
+    action = argv[0] if argv else "status"
+    if action in ("aus", "an") and len(argv) == 1:
+        config["aus"] = action == "aus"
+        save_config(config)
+        audit(f"Bruno: Zugang {action}")
+    elif action in ("frei", "sperren") and len(argv) == 2 and argv[1].isdigit():
+        nr = int(argv[1])
+        if action == "frei":
+            Guest(nr).need_ct(running=False)
+        config["frei"] = sorted({*config["frei"], nr} if action == "frei" else {*config["frei"]} - {nr})
+        save_config(config)
+        audit(f"Bruno: {action} {nr}")
+    elif action == "log":
+        print("\n".join(verlauf(50)["zeilen"]))
+        return
+    elif action != "status":
+        print(__doc__.strip().rsplit("\n", 1)[-1])
+        sys.exit(1)
+    print(f"Zugang für Claude: {'AUS' if config['aus'] else 'an'}")
+    print(f"Freie Container (Claude darf darin alles): {', '.join(map(str, config['frei'])) or 'keine'}")
+
+
+if __name__ == "__main__":
+    try:
+        if sys.argv[1:] == ["--rpc"]:
+            print(json.dumps(rpc(), ensure_ascii=False))
+        elif len(sys.argv) == 3 and sys.argv[1] == "--job" and re.fullmatch(r"[0-9a-f]{12}", sys.argv[2]):
+            job_main(sys.argv[2])
+        else:
+            admin(sys.argv[1:])
+    except Refused as e:
+        sys.exit(str(e))

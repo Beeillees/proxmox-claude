@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Nachgemachte Proxmox-Programme: verhalten sich je nach Aufrufname wie pvesh, pct, qm, ..."""
+import json
+import os
+import sys
+
+root = os.environ["FAKE_PVE"]
+state_file = os.path.join(root, "state.json")
+name, a = os.path.basename(sys.argv[0]), sys.argv[1:]
+with open(state_file) as f:
+    st = json.load(f)
+with open(os.path.join(root, "calls.log"), "a") as f:
+    f.write(json.dumps([name, *a]) + "\n")
+GB = 2**30
+
+
+def save():
+    with open(state_file, "w") as f:
+        json.dump(st, f)
+
+
+def out(x):
+    print(json.dumps(x) if not isinstance(x, str) else x)
+
+
+def fail(msg):
+    print(msg, file=sys.stderr if name == "pvesh" else sys.stdout)
+    sys.exit(2)
+
+
+if name == "pvesh":
+    p = a[1]
+    parts = p.strip("/").split("/")
+    if p == "/cluster/resources":
+        out([{k: v for k, v in g.items() if k not in ("config", "snap", "pending")} for g in st["guests"].values()])
+    elif p == "/nodes/localhost/status":
+        out({"pveversion": "9", "cpuinfo": {"cpus": 6}, "cpu": 0.02, "uptime": 9999,
+             "memory": {"used": 5 * GB, "total": 8 * GB}})
+    elif p == "/nodes/localhost/storage":
+        out(st["storage"])
+    elif p == "/cluster/nextid":
+        out(json.dumps(str(max(map(int, st["guests"])) + 1)))
+    elif p == "/cluster/backup":
+        out([{"id": "b1", "schedule": "sun 03:00", "all": 1}])
+    elif parts[-1] == "content":
+        out([{"vmid": 100, "ctime": 1766900000, "size": 4 * GB}])
+    else:
+        g = st["guests"][parts[3]]
+        tail = parts[4]
+        if tail == "config":
+            out(g["config"])
+        elif tail == "pending":
+            out(g["pending"])
+        elif tail == "snapshot":
+            out([{"name": s} for s in g["snap"]] + [{"name": "current"}])
+        elif tail == "status":
+            out({"status": g["status"]})
+elif name in ("pct", "qm"):
+    verb = a[0]
+    if verb == "create":
+        opts = dict(zip(a[3::2], a[4::2]))
+        st["guests"][a[1]] = {"vmid": int(a[1]), "type": "lxc", "name": opts["--hostname"], "status": "running",
+                              "maxmem": int(opts["--memory"]) * 2**20, "mem": 0,
+                              "config": {"rootfs": "local-lvm:x"}, "snap": [], "pending": []}
+        save()
+        sys.exit()
+    g = st["guests"][a[1]]
+    if verb == "set":
+        for k, v in zip(a[2::2], a[3::2]):
+            g["config"][k[2:]] = v
+        save()
+    elif verb == "resize":
+        g["config"][a[2]] += a[3]
+        save()
+    elif verb in ("reboot", "start", "shutdown", "stop"):
+        g["status"] = "stopped" if verb in ("shutdown", "stop") else "running"
+        save()
+    elif verb == "snapshot":
+        if st.get("snapfail"):
+            fail("snapshot feature is not available")
+        g["snap"].append(a[2])
+        save()
+    elif verb == "delsnapshot":
+        g["snap"].remove(a[2])
+        save()
+    elif verb == "rollback":
+        g["status"] = "running"
+        save()
+    elif verb == "exec":
+        cmd = a[a.index("--") + 1:]
+        if cmd[:2] == ["test", "-x"]:
+            sys.exit(0 if cmd[2] in ("/usr/bin/apt-get", "/usr/local/bin/hosec-update") else 1)
+        if cmd[0] == "bash":
+            os.execvp("bash", ["bash", *cmd[1:]])
+        if cmd[0] == "hostname":
+            out("192.168.178.90 fd00::1")
+        elif "upgrade" in cmd:
+            out("7 upgraded, 0 newly installed, 0 to remove")
+        elif cmd[0] == "journalctl":
+            out("log von innen, token=geheim123 123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+        elif cmd[0].endswith("hosec-update"):
+            out("Fertig.")
+elif name == "pveam":
+    if a[0] == "available":
+        out("system debian-13-standard_13.6-1_amd64.tar.zst\nsystem debian-13-standard_13.6-1_arm64.tar.zst")
+elif name == "journalctl":
+    out("log vom proxmox")
