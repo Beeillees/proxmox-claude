@@ -13,7 +13,7 @@ import pytest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GATE = os.path.join(ROOT, "host", "pve-claude")
 GB = 2**30
-APP = os.path.join(ROOT, "proxmox_claude", "app")
+APP = os.path.join(ROOT, "server")
 sys.path.insert(0, APP)
 
 
@@ -28,7 +28,7 @@ def pve(tmp_path, monkeypatch):
     """Nachgemachter Proxmox mit Home Assistant (100, VM), AdGuard (101) und hosec (102)."""
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    for n in ("pvesh", "pct", "qm", "pveam", "vzdump", "journalctl"):
+    for n in ("pvesh", "pct", "qm", "pveam", "pvesm", "ip", "vzdump", "journalctl"):
         (bindir / n).symlink_to(os.path.join(ROOT, "tests", "fakepve.py"))
     os.chmod(os.path.join(ROOT, "tests", "fakepve.py"), 0o755)
     state = {"guests": {"100": guest(100, "homeassistant", "qemu", 3072, scsi0="local-lvm:vm-100", ide2="x,media=cdrom",
@@ -238,12 +238,12 @@ def load(path, name):
     return module
 
 
-def test_only_anthropic_addresses():
-    const = load(os.path.join(ROOT, "proxmox_claude/ha_integration/proxmox_claude_proxy/const.py"), "const")
+def test_only_anthropic_addresses(monkeypatch):
+    import guard
     for ip in ("160.79.106.35", "153.61.210.1", "2607:6bc0::10", "::ffff:160.79.104.1"):
-        assert const.from_anthropic(ip), ip
-    for ip in ("160.79.112.1", "8.8.8.8", "192.168.178.72", "", None, "x", "2001:db8::1"):
-        assert not const.from_anthropic(ip), ip
+        assert guard.from_anthropic(ip), ip
+    for ip in ("160.79.112.1", "8.8.8.8", "192.168.178.72", "", "x", "2001:db8::1"):
+        assert not guard.from_anthropic(ip), ip
 
 
 def test_tools_match_gatekeeper():
@@ -269,14 +269,15 @@ def test_whole_chain(pve, tmp_path):
     """MCP-Client -> MCP-Server -> echtes SSH mit festem Befehl -> Türsteher."""
     data = tmp_path / "data"
     data.mkdir()
-    (data / "options.json").write_text('{"proxmox": "127.0.0.1"}')
+    (data / "proxmox").write_text("127.0.0.1\n")
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", str(data / "id_ed25519")], check=True)
     ssh_port, mcp_port = free_port(), free_port()
-    env = dict(os.environ, DATA_DIR=str(data), PROXMOX_SSH_PORT=str(ssh_port), MCP_PORT=str(mcp_port))
-    app = subprocess.Popen([sys.executable, "-c", "import asyncio,link,server; link.public_key(); "
-                            "asyncio.run(server.serve())"], cwd=APP, env=env)
-    until(lambda: (data / "id_ed25519.pub").exists())
+    env = dict(os.environ, CLAUDE_ZUGANG_DATA=str(data), PROXMOX_SSH_PORT=str(ssh_port), MCP_PORT=str(mcp_port))
+    app = subprocess.Popen([sys.executable, "server.py"], cwd=APP, env=env)
     key = " ".join((data / "id_ed25519.pub").read_text().split()[:2])
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(tmp_path / "host")], check=True)
+    hostkey = (tmp_path / "host.pub").read_text()
+    (data / "known_hosts").write_text(f"[127.0.0.1]:{ssh_port} {hostkey}")
     passed = " ".join(f"{k}={os.environ[k]}" for k in ("PVE_CLAUDE_TEST", "PVE_CLAUDE_TEST_ROOT", "FAKE_PVE", "PATH"))
     auth = tmp_path / "auth"
     auth.write_text(f'restrict,from="127.0.0.1",command="env {passed} {GATE} --rpc" {key} pve-claude\n')
@@ -291,22 +292,39 @@ def test_whole_chain(pve, tmp_path):
         until(lambda: socket.socket().connect_ex(("127.0.0.1", ssh_port)) == 0)
         import requests
 
+        base = f"http://127.0.0.1:{mcp_port}"
+        secret = (data / "adresse").read_text()
+        assert len(secret) > 40 and (data / "adresse").stat().st_mode & 0o777 == 0o600
+
+        def post(method, params=None, path=f"/{secret}/mcp", sender="160.79.106.35"):
+            return requests.post(base + path, timeout=60, headers={
+                "Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18",
+                "X-Forwarded-For": sender, "Host": "claude-zugang.example.ts.net"},
+                json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}})
+
         def mcp(method, params):
-            r = requests.post(f"http://127.0.0.1:{mcp_port}/mcp", timeout=60, headers={
-                "Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18"},
-                json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
-            return r.json()["result"]
+            return post(method, params).json()["result"]
+        # Vor der ersten Anfrage von Anthropic: nur die geheime Adresse zählt
+        for path in ("/", "/mcp", "/x/mcp", f"/{secret}", f"/{secret}/mcp/"):
+            assert post("tools/list", path=path).status_code == 404, path
+        assert post("tools/list", sender="8.8.8.8").status_code == 200
+        assert post("tools/list").status_code == 200
+        # Danach kommt nur noch Anthropic durch, auch mit erfundenem Absender
+        for sender in ("8.8.8.8", "", "160.79.106.35, 8.8.8.8"):
+            assert post("tools/list", sender=sender).status_code == 403, sender
+        assert requests.get(base + f"/{secret}/mcp", headers={"X-Forwarded-For": "160.79.106.35"},
+                            timeout=5).status_code == 405
         assert len(mcp("tools/list", {})["tools"]) == 14
         tool = lambda name, **a: json.loads(mcp("tools/call", {"name": name, "arguments": a})["content"][0]["text"])
         assert len(tool("uebersicht")["gaeste"]) == 3
         assert tool("einstellen", nr=100, ram_mb=4096)["status"] == "fertig"
         assert "geschützt" in tool("ausfuehren", nr=102, befehl="id")["fehler"]
         # Mit dem Schlüssel direkt am Türsteher vorbei: geht nicht
-        base = ["ssh", "-i", str(data / "id_ed25519"), "-p", str(ssh_port), "-o", "BatchMode=yes",
+        ssh = ["ssh", "-i", str(data / "id_ed25519"), "-p", str(ssh_port), "-o", "BatchMode=yes",
                 "-o", f"UserKnownHostsFile={data}/known_hosts"]
-        p = subprocess.run([*base, "root@127.0.0.1", "cat /etc/shadow"], input="", capture_output=True, text=True)
+        p = subprocess.run([*ssh, "root@127.0.0.1", "cat /etc/shadow"], input="", capture_output=True, text=True)
         assert "nicht verstanden" in p.stdout and "root:" not in p.stdout
-        p = subprocess.run([*base, "-N", "-o", "ExitOnForwardFailure=yes", "-R", f"{free_port()}:127.0.0.1:22",
+        p = subprocess.run([*ssh, "-N", "-o", "ExitOnForwardFailure=yes", "-R", f"{free_port()}:127.0.0.1:22",
                             "root@127.0.0.1"], capture_output=True, text=True, timeout=20)
         assert p.returncode != 0
     finally:
@@ -326,20 +344,29 @@ def until(check, timeout=15):
 
 
 def test_installer(pve, tmp_path):
-    script = open(os.path.join(ROOT, "host/install.sh")).read()
+    """Installation mit nachgemachtem Proxmox, zweimal hintereinander."""
+    with open(os.path.join(ROOT, "host/install.sh")) as f:
+        script = f.read()
     for old, new in (("/root/.ssh", f"{tmp_path}/ssh"), ("/etc/logrotate.d", str(tmp_path)),
-                     ("/usr/local/sbin/pve-claude status", f"{GATE} status"),
-                     ("install -m 755 \"$TMP\" /usr/local/sbin/pve-claude", f'install -m 755 "$TMP" {tmp_path}/gate')):
-        assert old in script
+                     ("/usr/local/sbin/pve-claude\n", f"{tmp_path}/gate\n"), ("/usr/local/sbin/pve-claude status", f"{GATE} status"),
+                     ("/etc/ssh/ssh_host_ed25519_key.pub", f"{tmp_path}/hostkey.pub")):
+        assert old in script, old
         script = script.replace(old, new)
-    key = "ssh-ed25519 " + "A" * 60
-    env = dict(os.environ, PVE_CLAUDE_SRC=f"file://{GATE}")
-    go = lambda *a: subprocess.run(["bash", "-s", "--", *a], input=script, capture_output=True, text=True, env=env)
+    (tmp_path / "hostkey.pub").write_text("ssh-ed25519 HOSTKEY root@pve\n")
+    archive = tmp_path / "repo.tgz"
+    subprocess.run(["tar", "czf", archive, "--exclude=.git", "-C", os.path.dirname(ROOT), os.path.basename(ROOT)], check=True)
+    env = dict(os.environ, PVE_CLAUDE_ARCHIVE=f"file://{archive}")
     (tmp_path / "ssh").mkdir()
     (tmp_path / "ssh/authorized_keys").write_text("ssh-rsa BRUNO bruno@pc\n")
     for _ in range(2):
-        r = go(key, "192.168.178.107")
+        r = subprocess.run(["bash"], input=script, capture_output=True, text=True, env=env)     # wie curl | bash
         assert r.returncode == 0, r.stderr + r.stdout
+        assert "https://geheim" in r.stdout and "Zugang für Claude: an" in r.stdout
     lines = (tmp_path / "ssh/authorized_keys").read_text().splitlines()
-    assert len(lines) == 2 and lines[0].startswith("ssh-rsa BRUNO") and lines[1].endswith(key + " pve-claude")
-    assert go('ssh-ed25519 AAA" x', "192.168.178.107").returncode == 1 and go(key, "").returncode == 1
+    assert lines == ["ssh-rsa BRUNO bruno@pc",
+                     'restrict,from="192.168.178.0/24",command="/usr/local/sbin/pve-claude --rpc" '
+                     "ssh-ed25519 AAAATEST pve-claude"]
+    creates = [c for c in pve.calls() if c[:2] == ["pct", "create"]]
+    assert len(creates) == 1 and creates[0][3].endswith("amd64.tar.zst")
+    assert (tmp_path / "known_hosts.in").read_text() == "192.168.178.121 ssh-ed25519 HOSTKEY\n"
+    assert os.access(tmp_path / "gate", os.X_OK)

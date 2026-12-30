@@ -4,8 +4,9 @@ Claude kann damit VMs und Container auf dem Proxmox ansehen und pflegen, aber nu
 In diesem Repo stehen keine Passwörter und keine Schlüssel, die entstehen erst bei dir.
 
 ## Wie es zusammenhängt
-Claude → geheime Adresse in Home Assistant (nur aus dem Netz von Anthropic) → App „Proxmox für Claude“ → SSH mit
+Claude → Tailscale Funnel → Container `claude-zugang` (geheime Adresse, nur aus dem Netz von Anthropic) → SSH mit
 eigenem Schlüssel → Türsteher `pve-claude` auf dem Proxmox. **Was erlaubt ist, entscheidet allein der Türsteher.**
+Der Weg läuft nicht über Home Assistant und geht deshalb auch, wenn dort etwas hängt.
 
 | Bereich | Erlaubt |
 |---|---|
@@ -17,10 +18,14 @@ eigenem Schlüssel → Türsteher `pve-claude` auf dem Proxmox. **Was erlaubt is
 Von seinen eigenen Snapshots behält Claude je VM oder Container die letzten 3, deine fasst er nicht an.
 
 ## Einrichten
-1. In Home Assistant dieses Repo im App-Store hinzufügen, „Proxmox für Claude“ installieren und starten.
-2. Im Protokoll der App steht ein Befehl (`curl … | bash …`). Einmal in der **Proxmox-Shell** einfügen.
-3. Home Assistant einmal komplett neu starten. Danach steht im Protokoll die Adresse für Claude.
-4. In Claude unter Konnektoren einen eigenen Konnektor mit dieser Adresse anlegen, Anmeldung: keine.
+1. Kostenloses Konto bei Tailscale anlegen.
+2. In der **Proxmox-Shell**, der Befehl fragt zwischendurch per Link nach der Anmeldung bei Tailscale:
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/Beeillees/proxmox-claude/main/host/install.sh | bash
+   ```
+3. Bei Tailscale unter **Machines** bei `claude-zugang` **Disable key expiry** wählen, sonst endet der Zugang nach
+   einigen Monaten von selbst.
+4. In Claude einen eigenen Konnektor mit der angezeigten Adresse anlegen, ohne Anmeldung.
    Die Adresse ist geheim wie ein Passwort, auch nicht in den Chat kopieren.
 
 ## In der Proxmox-Shell
@@ -30,10 +35,17 @@ Von seinen eigenen Snapshots behält Claude je VM oder Container die letzten 3, 
 | `pve-claude frei 102` | Claude darf in Container 102 alles |
 | `pve-claude sperren 102` | Freigabe zurücknehmen |
 | `pve-claude log` | was Claude zuletzt geändert hat |
+| `pct exec NUMMER -- claude-zugang-adresse` | Adresse für den Konnektor nochmal anzeigen |
 
-Den Türsteher aktualisiert nur, wer den Befehl aus Schritt 2 nochmal ausführt. Ein Update der App allein kann die
-Grenzen also nicht verschieben. Ganz entfernen: Zeile mit `pve-claude` aus `/root/.ssh/authorized_keys` löschen,
-dann `rm -r /usr/local/sbin/pve-claude /etc/pve-claude /var/lib/pve-claude`.
+## Pflege
+Debian und Tailscale halten sich im Container selbst aktuell. Claude kann den Server im Container aktualisieren,
+den **Türsteher aber nur du**, mit dem Befehl aus Schritt 2. Ein Update allein kann die Grenzen also nicht verschieben.
+
+Neue geheime Adresse: im Container `rm /var/lib/claude-zugang/adresse && systemctl restart claude-zugang`, danach den
+Konnektor in Claude neu anlegen.
+
+Ganz entfernen: Container löschen, Zeile mit `pve-claude` aus `/root/.ssh/authorized_keys` löschen, dann
+`rm -r /usr/local/sbin/pve-claude /etc/pve-claude /var/lib/pve-claude`.
 
 ## Entwicklung
 ```bash

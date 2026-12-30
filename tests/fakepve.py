@@ -57,6 +57,10 @@ if name == "pvesh":
             out({"status": g["status"]})
 elif name in ("pct", "qm"):
     verb = a[0]
+    if verb == "list":
+        out("VMID Status Lock Name\n" + "\n".join(f"{k} {g['status']} {g['name']}" for k, g in st["guests"].items()
+                                                   if g["type"] == "lxc"))
+        sys.exit()
     if verb == "create":
         opts = dict(zip(a[3::2], a[4::2]))
         st["guests"][a[1]] = {"vmid": int(a[1]), "type": "lxc", "name": opts["--hostname"], "status": "running",
@@ -65,7 +69,9 @@ elif name in ("pct", "qm"):
         save()
         sys.exit()
     g = st["guests"][a[1]]
-    if verb == "set":
+    if verb == "status":
+        out(f"status: {g['status']}")
+    elif verb == "set":
         for k, v in zip(a[2::2], a[3::2]):
             g["config"][k[2:]] = v
         save()
@@ -90,6 +96,18 @@ elif name in ("pct", "qm"):
         cmd = a[a.index("--") + 1:]
         if cmd[:2] == ["test", "-x"]:
             sys.exit(0 if cmd[2] in ("/usr/bin/apt-get", "/usr/local/bin/hosec-update") else 1)
+        if g["name"] == "claude-zugang":       # Installation: Befehle erkennen statt ausführen
+            text = cmd[-1]
+            if "known_hosts" in text:
+                with open(os.path.join(root, "known_hosts.in"), "w") as f:
+                    f.write(sys.stdin.read())
+            elif "tar x" in text:
+                sys.exit(0 if b"server/setup.sh" in sys.stdin.buffer.read() else 1)
+            elif "id_ed25519.pub" in text:
+                out("ssh-ed25519 AAAATEST")
+            elif text == "claude-zugang-adresse":
+                out("https://geheim")
+            sys.exit(0)
         if cmd[0] == "bash":
             os.execvp("bash", ["bash", *cmd[1:]])
         if cmd[0] == "hostname":
@@ -103,5 +121,9 @@ elif name in ("pct", "qm"):
 elif name == "pveam":
     if a[0] == "available":
         out("system debian-13-standard_13.6-1_amd64.tar.zst\nsystem debian-13-standard_13.6-1_arm64.tar.zst")
+elif name == "pvesm":
+    out("Name Type Status\nlocal-lvm lvmthin active 1")
+elif name == "ip":
+    out([{"addr_info": [{"local": "192.168.178.121", "prefixlen": 24}]}])
 elif name == "journalctl":
     out("log vom proxmox")
