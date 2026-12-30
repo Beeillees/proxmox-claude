@@ -25,11 +25,12 @@ if not BASE:
     os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 os.environ["LC_ALL"] = "C.UTF-8"
 
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 NODE = "/nodes/localhost"
 WAIT = 45                 # so lange wartet ein Aufruf, danach läuft der Auftrag im Hintergrund weiter
 MAX_OUTPUT = 30_000
 KEEP_SNAPSHOTS = 3
+PLAN = "claude-backup"     # Kennung des einen Backup-Plans, den Claude anlegen und ändern darf
 GB = 2**30
 
 
@@ -217,6 +218,16 @@ def backups():
     return {"backups": sorted(out, key=lambda b: b["zeit"] or "", reverse=True)[:60], "auftraege": jobs}
 
 
+def platten():
+    """Eingebaute Platten. „leer“ heißt: keine Partition, kein Dateisystem, nirgends benutzt."""
+    rows = api(f"{NODE}/disks/list", **{"include-partitions": 1})
+    parents = {r.get("parent") for r in rows}
+    return {"platten": [{
+        "platte": r["devpath"], "modell": (r.get("model") or "").strip(), "groesse_gb": gb(r.get("size")),
+        "art": r.get("type"), "zustand": r.get("health"), "benutzt_als": r.get("used"),
+        "leer": not r.get("used") and r["devpath"] not in parents} for r in rows if not r.get("parent")]}
+
+
 def verlauf(zeilen=50):
     number(zeilen, 1, 300, "zeilen")
     try:
@@ -388,6 +399,60 @@ def backup(nr):
     return {"speicher": best["storage"]}
 
 
+def speicher_anlegen(platte, name="backup"):
+    """Richtet eine LEERE Platte als Speicher für Backups ein. Ist irgendetwas darauf, wird abgelehnt."""
+    text(platte, r"/dev/(sd[a-z]|nvme\d+n\d+)", "platte")
+    text(name, r"[a-z][a-z0-9-]{1,20}", "name")
+    disk = next((d for d in platten()["platten"] if d["platte"] == platte), None)
+    if disk is None:
+        raise Refused(f"{platte} gibt es nicht.")
+    found = run("wipefs", "--no-act", "--noheadings", platte).strip()
+    if not disk["leer"] or found:
+        raise Refused(f"{platte} ({disk['modell']}) ist nicht leer. Löschen kann nur Bruno: Proxmox, pve, Disks, "
+                      "Platte anklicken, Wipe Disk.")
+    if any(s["storage"] == name for s in api("/storage")):
+        raise Refused(f"Einen Speicher namens {name} gibt es schon.")
+    say(f"Richte {platte} ({disk['modell']}) ein")
+    # Proxmox prüft selbst auch noch einmal, dass die Platte unbenutzt ist
+    run("pvesh", "create", f"{NODE}/disks/directory", "--device", platte, "--name", name, "--filesystem", "ext4",
+        "--add_storage", 1)
+    for _ in range(30):
+        store = next((s for s in api(f"{NODE}/storage") if s["storage"] == name and s.get("active")), None)
+        if store:
+            break
+        time.sleep(1)
+    else:
+        raise Refused(f"Die Platte ist eingerichtet, aber der Speicher {name} ist nicht aktiv geworden.")
+    run("pvesm", "set", name, "--content", "backup")     # nur Backups, sonst landen dort auch Container
+    return {"speicher": name, "platte": platte, "modell": disk["modell"], "frei_gb": gb(store.get("avail"))}
+
+
+def backup_plan(speicher, zeitplan="sun 03:00", behalten=4):
+    """Der eine regelmäßige Backup-Plan: alle VMs und Container. Bestehende Aufbewahrung wird nie verkürzt."""
+    day = "(mon|tue|wed|thu|fri|sat|sun)"
+    text(zeitplan, rf"({day}(,{day})* )?([01]\d|2[0-3]):[0-5]\d", "zeitplan")
+    number(behalten, 2, 30, "behalten")
+    stores = {s["storage"] for s in api(f"{NODE}/storage") if s.get("active") and "backup" in s.get("content", "")}
+    if not isinstance(speicher, str) or speicher not in stores:
+        raise Refused(f"Backups gehen nur auf: {', '.join(sorted(stores)) or 'keinen Speicher'}.")
+    jobs = {j["id"]: j for j in api("/cluster/backup")}
+    if set(jobs) - {PLAN}:
+        raise Refused("Es gibt schon einen Backup-Plan von Bruno. Den ändert nur er: Datacenter, Backup.")
+    if PLAN in jobs:
+        old = jobs[PLAN].get("prune-backups") or {}
+        old = old if isinstance(old, dict) else dict(p.split("=", 1) for p in old.split(","))
+        if behalten < int(old.get("keep-last", 0)):
+            raise Refused(f"Bisher bleiben {old['keep-last']} Backups liegen. Weniger würde alte löschen, "
+                          "das stellt nur Bruno ein: Datacenter, Backup.")
+    args = ["--schedule", zeitplan, "--storage", speicher, "--all", 1, "--mode", "snapshot", "--compress", "zstd",
+            "--enabled", 1, "--prune-backups", f"keep-last={behalten}", "--notes-template", "{{guestname}}"]
+    if PLAN in jobs:
+        run("pvesh", "set", f"/cluster/backup/{PLAN}", *args)
+    else:
+        run("pvesh", "create", "/cluster/backup", "--id", PLAN, *args)
+    return {"auftraege": backups()["auftraege"]}
+
+
 def aktualisieren(nr, teil="alles"):
     g = Guest(nr)
     g.need_ct()
@@ -467,9 +532,9 @@ def ausfuehren(nr, befehl, eingabe=None, zeitlimit_s=300):
     return {"rueckgabe": p.returncode, "ausgabe": cut(redact(p.stdout))}
 
 
-READ = {f.__name__: f for f in (uebersicht, details, protokoll, backups, verlauf, auftrag)}
+READ = {f.__name__: f for f in (uebersicht, details, protokoll, backups, platten, verlauf, auftrag)}
 WRITE = {f.__name__: f for f in (einstellen, strom, snapshot, zuruecksetzen, backup, aktualisieren,
-                                 container_anlegen, ausfuehren)}
+                                 container_anlegen, ausfuehren, speicher_anlegen, backup_plan)}
 
 
 # --- Aufrufe von Claude ---------------------------------------------------------

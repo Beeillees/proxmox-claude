@@ -28,7 +28,20 @@ def fail(msg):
     sys.exit(2)
 
 
-if name == "pvesh":
+if name == "pvesh" and a[0] in ("create", "set"):
+    opts = dict(zip(a[2::2], a[3::2], strict=True))
+    if a[1] == "/nodes/localhost/disks/directory":
+        disk = next(d for d in st["disks"] if d["devpath"] == opts["--device"])
+        disk["used"] = "partitions"
+        st["storage"].append({"storage": opts["--name"], "active": 1, "content": "rootdir,images,backup",
+                              "avail": 200 * GB})
+    else:
+        key = opts.get("--id") or a[1].rsplit("/", 1)[1]
+        st["jobs"] = [j for j in st["jobs"] if j["id"] != key] + [
+            {"id": key, "schedule": opts["--schedule"], "storage": opts["--storage"], "all": 1, "enabled": 1,
+             "prune-backups": {"keep-last": opts["--prune-backups"].split("=")[1]}}]
+    save()
+elif name == "pvesh":
     p = a[1]
     parts = p.strip("/").split("/")
     if p == "/cluster/resources":
@@ -41,7 +54,11 @@ if name == "pvesh":
     elif p == "/cluster/nextid":
         out(json.dumps(str(max(map(int, st["guests"])) + 1)))
     elif p == "/cluster/backup":
-        out([{"id": "b1", "schedule": "sun 03:00", "all": 1}])
+        out(st["jobs"])
+    elif p == "/storage":
+        out(st["storage"])
+    elif p == "/nodes/localhost/disks/list":
+        out(st["disks"])
     elif parts[-1] == "content":
         out([{"vmid": 100, "ctime": 1766900000, "size": 4 * GB}])
     else:
@@ -121,6 +138,11 @@ elif name in ("pct", "qm"):
 elif name == "pveam":
     if a[0] == "available":
         out("system debian-13-standard_13.6-1_amd64.tar.zst\nsystem debian-13-standard_13.6-1_arm64.tar.zst")
+elif name == "wipefs":
+    out(st.get("signatures", {}).get(a[-1], ""))
+elif name == "pvesm" and a[0] == "set":
+    next(s for s in st["storage"] if s["storage"] == a[1])["content"] = a[3]
+    save()
 elif name == "pvesm":
     out("Name Type Status\nlocal-lvm lvmthin active 1")
 elif name == "ip":

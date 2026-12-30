@@ -13,7 +13,8 @@ Der Weg läuft nicht über Home Assistant und geht deshalb auch, wenn dort etwas
 | Alle VMs und Container | ansehen, RAM, Kerne, Platte vergrößern, Autostart, Name, Startreihenfolge, starten, neu starten, Snapshot, Backup |
 | Alle Container | Logs lesen, Debian und App aktualisieren (vorher immer ein Snapshot) |
 | Neue und freigegebene Container | darin alles, herunterfahren, auf eigenen Snapshot zurücksetzen |
-| Nie | VMs, Container oder Backups löschen, Befehle auf dem Proxmox, Netzwerk, Benutzer, Firewall |
+| Platten und Backups | Platten ansehen, eine **leere** Platte als Backup-Speicher einrichten, einen regelmäßigen Backup-Plan für alles anlegen |
+| Nie | VMs, Container, Backups oder Platten löschen, die Aufbewahrung von Backups verkürzen, Befehle auf dem Proxmox, Netzwerk, Benutzer, Firewall |
 
 Von seinen eigenen Snapshots behält Claude je VM oder Container die letzten 3, deine fasst er nicht an.
 

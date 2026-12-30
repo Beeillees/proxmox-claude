@@ -28,7 +28,7 @@ def pve(tmp_path, monkeypatch):
     """Nachgemachter Proxmox mit Home Assistant (100, VM), AdGuard (101) und hosec (102)."""
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    for n in ("pvesh", "pct", "qm", "pveam", "pvesm", "ip", "vzdump", "journalctl"):
+    for n in ("pvesh", "pct", "qm", "pveam", "pvesm", "ip", "vzdump", "journalctl", "wipefs"):
         (bindir / n).symlink_to(os.path.join(ROOT, "tests", "fakepve.py"))
     os.chmod(os.path.join(ROOT, "tests", "fakepve.py"), 0o755)
     state = {"guests": {"100": guest(100, "homeassistant", "qemu", 3072, scsi0="local-lvm:vm-100", ide2="x,media=cdrom",
@@ -36,7 +36,13 @@ def pve(tmp_path, monkeypatch):
                         "101": guest(101, "adguard", "lxc", rootfs="local-lvm:vm-101"),
                         "102": guest(102, "hosec", "lxc", rootfs="local-lvm:vm-102", cores=2)},
              "storage": [{"storage": "local", "active": 1, "content": "backup,vztmpl", "avail": 50 * GB},
-                         {"storage": "local-lvm", "active": 1, "content": "rootdir,images", "avail": 100 * GB}]}
+                         {"storage": "local-lvm", "active": 1, "content": "rootdir,images", "avail": 100 * GB}],
+             "jobs": [],
+             "disks": [{"devpath": "/dev/nvme0n1", "model": "System", "size": 238 * GB, "used": "BIOS boot"},
+                       {"devpath": "/dev/nvme0n1p3", "parent": "/dev/nvme0n1", "used": "LVM"},
+                       {"devpath": "/dev/sda", "model": "Samsung SSD 850 EVO 250GB", "size": 232 * GB},
+                       {"devpath": "/dev/sdb", "model": "Alt", "size": 100 * GB},
+                       {"devpath": "/dev/sdb1", "parent": "/dev/sdb", "used": "ext4"}]}
     (tmp_path / "state.json").write_text(json.dumps(state))
     for k, v in {"PVE_CLAUDE_TEST": "1", "PVE_CLAUDE_TEST_ROOT": str(tmp_path / "root"), "FAKE_PVE": str(tmp_path),
                  "PATH": f"{bindir}:{os.environ['PATH']}"}.items():
@@ -146,9 +152,15 @@ def test_nonsense_is_refused(pve, request_text):
 
 def test_nothing_can_delete_or_touch_host():
     source = open(GATE).read()
-    for forbidden in ("destroy", "shell=True", "os.system", "pveum", "/firewall", '"restore"', "qmrestore", "pvesh\", \"set",
-                      "pvesh\", \"create", "pvesh\", \"delete"):
+    for forbidden in ("destroy", "shell=True", "os.system", "pveum", "/firewall", '"restore"', "qmrestore", '"delete"', "mkfs", "sgdisk",
+                      "wipedisk", "--cleanup", "prune-backups\", \"delete"):
         assert forbidden not in source, forbidden
+    # Am Proxmox selbst darf genau das geändert werden und sonst nichts
+    assert set(re.findall(r'run\("pvesh", (.+?),', source)) == {'"create"', '"set"'}
+    assert re.findall(r'run\("pvesh", "\w+", (f?"[^"]+")', source) == [
+        'f"{NODE}/disks/directory"', 'f"/cluster/backup/{PLAN}"', '"/cluster/backup"']
+    assert re.findall(r'run\("pvesm", ([^)]+)\)', source) == ['"set", name, "--content", "backup"']
+    assert re.findall(r'run\("wipefs", ([^)]+)\)', source) == ['"--no-act", "--noheadings", platte']
 
 
 def test_update_takes_snapshot_first(pve):
@@ -192,6 +204,45 @@ def test_create_and_work_in_own_container(pve):
 def test_new_files_are_readable_for_services(pve):
     pve.do("container_anlegen", name="x")
     assert pve.do("ausfuehren", nr=103, befehl="umask")["ausgabe"].strip() == "0022"
+
+
+def test_only_empty_disks_become_storage(pve):
+    empty = {d["platte"]: d["leer"] for d in pve.call("platten")["ergebnis"]["platten"]}
+    assert empty == {"/dev/nvme0n1": False, "/dev/sda": True, "/dev/sdb": False}
+    for disk in ("/dev/nvme0n1", "/dev/sdb"):
+        assert "nicht leer" in pve.refused("speicher_anlegen", platte=disk)
+    for disk in ("/dev/sda1", "/dev/sdz", "sda", "/dev/sda --force", "/dev/../dev/sda", None):
+        pve.refused("speicher_anlegen", platte=disk)
+    assert "schon" in pve.refused("speicher_anlegen", platte="/dev/sda", name="local")
+    assert pve.do("speicher_anlegen", platte="/dev/sda")["frei_gb"] == 200
+    assert pve.state()["storage"][-1]["content"] == "backup"
+    assert "nicht leer" in pve.refused("speicher_anlegen", platte="/dev/sda", name="nochmal")
+    changed = [c for c in pve.calls() if c[0] in ("pvesh", "wipefs") and c[1] != "get"]
+    assert all("--no-act" in c for c in changed if c[0] == "wipefs")
+
+
+def test_disk_with_leftover_filesystem_is_refused(pve):
+    state = pve.state()
+    state["signatures"] = {"/dev/sda": "sda 0x438 ext4"}
+    (pve.root / "state.json").write_text(json.dumps(state))
+    assert "nicht leer" in pve.refused("speicher_anlegen", platte="/dev/sda")
+
+
+def test_backup_plan(pve):
+    assert pve.do("backup_plan", speicher="local")["auftraege"][0]["schedule"] == "sun 03:00"
+    assert pve.do("backup_plan", speicher="local", zeitplan="mon,thu 02:30", behalten=6)["auftraege"][0]["id"]
+    assert len(pve.state()["jobs"]) == 1
+    assert "Weniger" in pve.refused("backup_plan", speicher="local", behalten=4)
+    for bad in ({"speicher": "local-lvm"}, {"speicher": "local", "zeitplan": "sun 25:00"}, {"speicher": ["local"]},
+                {"speicher": "local", "zeitplan": "*/1"}, {"speicher": "local", "behalten": 0}):
+        pve.refused("backup_plan", **bad)
+
+
+def test_brunos_own_backup_plan_is_untouched(pve):
+    state = pve.state()
+    state["jobs"] = [{"id": "b1", "schedule": "sat 01:00", "all": 1}]
+    (pve.root / "state.json").write_text(json.dumps(state))
+    assert "Bruno" in pve.refused("backup_plan", speicher="local")
 
 
 def test_backup_keeps_old_ones(pve):

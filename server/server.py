@@ -13,13 +13,14 @@ from mcp.types import ToolAnnotations
 log = logging.getLogger("proxmox.mcp")
 PORT = int(os.environ.get("MCP_PORT", "8098"))
 PATH = "/mcp"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 INSTRUCTIONS = """Bruno's Proxmox (Heimserver OptiPlex): VMs und Container ansehen und pflegen.
 - Einstieg: uebersicht. Vor jeder Änderung den Ist-Zustand ansehen (details) und Bruno sagen, was sich ändert.
 - Alle VMs und Container: einstellen, strom (start/neustart), snapshot, backup. Container auch: aktualisieren.
 - Nur freie Container (frei_fuer_claude): ausfuehren, zuruecksetzen, herunterfahren. Neu angelegte sind frei,
   andere gibt nur Bruno frei. Nicht versuchen, eine Absage zu umgehen; sie sagt, was Bruno selbst tun kann.
+- Leere Platten: speicher_anlegen, danach backup_plan. Volle Platten löscht nur Bruno selbst.
 - Lange Aufträge laufen im Hintergrund weiter: mit auftrag(id) nachsehen, nicht nochmal starten.
 - Neustart nur nach ausdrücklichem Ja von Bruno: Mit der VM homeassistant fallen Home Assistant und seine Konnektoren
   ein paar Minuten aus. AdGuard ist der DNS im ganzen Haus, bei Neustart ist kurz das Internet weg. Im Container
@@ -66,6 +67,12 @@ async def protokoll(nr: int | None = None, dienst: str | None = None, zeilen: in
 async def backups() -> dict:
     """Vorhandene Backups und geplante Backup-Aufträge."""
     return await ask("backups")
+
+
+@server.tool(annotations=READ)
+async def platten() -> dict:
+    """Eingebaute Platten mit Modell, Größe, Zustand und ob sie leer sind."""
+    return await ask("platten")
 
 
 @server.tool(annotations=READ)
@@ -116,6 +123,20 @@ async def zuruecksetzen(nr: int, snapshot: str) -> dict:
 async def backup(nr: int) -> dict:
     """Vollständiges Backup jetzt anlegen. Vorhandene Backups bleiben liegen. Kann lange dauern."""
     return await ask("backup", nr=nr)
+
+
+@server.tool(annotations=CHANGE)
+async def speicher_anlegen(platte: str, name: str = "backup") -> dict:
+    """Leere Platte (siehe platten) formatieren und als Speicher nur für Backups einrichten, z. B. /dev/sda.
+    Ist noch etwas darauf, wird abgelehnt; löschen kann nur Bruno."""
+    return await ask("speicher_anlegen", platte=platte, name=name)
+
+
+@server.tool(annotations=CHANGE)
+async def backup_plan(speicher: str, zeitplan: str = "sun 03:00", behalten: int = 4) -> dict:
+    """Regelmäßiges Backup aller VMs und Container anlegen oder ändern. zeitplan: "sun 03:00", "mon,thu 02:30" oder
+    "03:00" (täglich). behalten: so viele Backups bleiben je VM und Container, Proxmox räumt ältere weg."""
+    return await ask("backup_plan", speicher=speicher, zeitplan=zeitplan, behalten=behalten)
 
 
 @server.tool(annotations=CHANGE)
