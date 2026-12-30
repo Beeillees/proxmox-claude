@@ -1,6 +1,7 @@
 #!/bin/bash
 # Läuft im Container claude-zugang. Nochmal ausführen aktualisiert ihn.
 set -euo pipefail
+umask 022
 APP=/opt/claude-zugang
 DATA=/var/lib/claude-zugang
 cd "$(dirname "$0")"

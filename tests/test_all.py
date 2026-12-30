@@ -189,6 +189,11 @@ def test_create_and_work_in_own_container(pve):
     assert pve.do("strom", nr=103, aktion="herunterfahren")["status"] == "stopped"
 
 
+def test_new_files_are_readable_for_services(pve):
+    pve.do("container_anlegen", name="x")
+    assert pve.do("ausfuehren", nr=103, befehl="umask")["ausgabe"].strip() == "0022"
+
+
 def test_backup_keeps_old_ones(pve):
     assert pve.do("backup", nr=100) == {"speicher": "local"}
     call = next(c for c in pve.calls() if c[0] == "vzdump")
