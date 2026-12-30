@@ -370,7 +370,7 @@ def test_whole_chain(pve, tmp_path):
             assert post("tools/list", sender=sender).status_code == 403, sender
         assert requests.get(base + f"/{secret}/mcp", headers={"X-Forwarded-For": "160.79.106.35"},
                             timeout=5).status_code == 405
-        assert len(mcp("tools/list", {})["tools"]) == 14
+        assert len(mcp("tools/list", {})["tools"]) == 17
         tool = lambda name, **a: json.loads(mcp("tools/call", {"name": name, "arguments": a})["content"][0]["text"])
         assert len(tool("uebersicht")["gaeste"]) == 3
         assert tool("einstellen", nr=100, ram_mb=4096)["status"] == "fertig"
