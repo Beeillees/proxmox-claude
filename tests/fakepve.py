@@ -105,7 +105,7 @@ elif name in ("pct", "qm"):
                 sys.exit(0 if b"server/setup.sh" in sys.stdin.buffer.read() else 1)
             elif "id_ed25519.pub" in text:
                 out("ssh-ed25519 AAAATEST")
-            elif text == "claude-zugang-adresse":
+            elif text == "/usr/local/bin/claude-zugang-adresse":
                 out("https://geheim")
             sys.exit(0)
         if cmd[0] == "bash":

@@ -35,7 +35,7 @@ Von seinen eigenen Snapshots behält Claude je VM oder Container die letzten 3, 
 | `pve-claude frei 102` | Claude darf in Container 102 alles |
 | `pve-claude sperren 102` | Freigabe zurücknehmen |
 | `pve-claude log` | was Claude zuletzt geändert hat |
-| `pct exec NUMMER -- claude-zugang-adresse` | Adresse für den Konnektor nochmal anzeigen |
+| `pct exec NUMMER -- /usr/local/bin/claude-zugang-adresse` | Adresse für den Konnektor nochmal anzeigen |
 
 ## Pflege
 Debian und Tailscale halten sich im Container selbst aktuell. Claude kann den Server im Container aktualisieren,

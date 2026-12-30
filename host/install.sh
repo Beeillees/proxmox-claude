@@ -84,9 +84,9 @@ sys.exit(r.get(\"fehler\"))"'
     echo
     echo "Fertig. Das ist die geheime Adresse für den Konnektor in Claude. Bitte nicht in den Chat kopieren:"
     echo
-    in_ct claude-zugang-adresse
+    in_ct /usr/local/bin/claude-zugang-adresse
     echo
-    echo "Nochmal anzeigen: pct exec $CT -- claude-zugang-adresse     Zugang abschalten: pve-claude aus"
+    echo "Nochmal anzeigen: pct exec $CT -- /usr/local/bin/claude-zugang-adresse     Zugang abschalten: pve-claude aus"
 }
 
 in_ct() { pct exec "$CT" -- bash -c "$1" </dev/null; }
