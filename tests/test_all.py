@@ -158,7 +158,7 @@ def test_nothing_can_delete_or_touch_host():
     # Am Proxmox selbst darf genau das geändert werden und sonst nichts
     assert set(re.findall(r'run\("pvesh", (.+?),', source)) == {'"create"', '"set"'}
     assert re.findall(r'run\("pvesh", "\w+", (f?"[^"]+")', source) == [
-        'f"{NODE}/disks/directory"', 'f"/cluster/backup/{PLAN}"', '"/cluster/backup"']
+        'f"/nodes/{os.uname().nodename}/disks/directory"', 'f"/cluster/backup/{PLAN}"', '"/cluster/backup"']
     assert re.findall(r'run\("pvesm", ([^)]+)\)', source) == ['"set", name, "--content", "backup"']
     assert re.findall(r'run\("wipefs", ([^)]+)\)', source) == ['"--no-act", "--noheadings", platte']
 

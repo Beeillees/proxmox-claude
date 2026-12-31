@@ -13,7 +13,7 @@ from mcp.types import ToolAnnotations
 log = logging.getLogger("proxmox.mcp")
 PORT = int(os.environ.get("MCP_PORT", "8098"))
 PATH = "/mcp"
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 
 INSTRUCTIONS = """Bruno's Proxmox (Heimserver OptiPlex): VMs und Container ansehen und pflegen.
 - Einstieg: uebersicht. Vor jeder Änderung den Ist-Zustand ansehen (details) und Bruno sagen, was sich ändert.

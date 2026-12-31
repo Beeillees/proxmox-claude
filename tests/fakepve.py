@@ -30,10 +30,11 @@ def fail(msg):
 
 if name == "pvesh" and a[0] in ("create", "set"):
     opts = dict(zip(a[2::2], a[3::2], strict=True))
-    if a[1] == "/nodes/localhost/disks/directory":
+    if a[1].endswith("/disks/directory"):
         disk = next(d for d in st["disks"] if d["devpath"] == opts["--device"])
         disk["used"] = "partitions"
-        st["storage"].append({"storage": opts["--name"], "active": 1, "content": "rootdir,images,backup",
+        st["storage"].append({"storage": opts["--name"], "active": int(a[1].split("/")[2] == os.uname().nodename),
+                              "content": "rootdir,images,backup",
                               "avail": 200 * GB})
     else:
         key = opts.get("--id") or a[1].rsplit("/", 1)[1]

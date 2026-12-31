@@ -25,7 +25,7 @@ if not BASE:
     os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 os.environ["LC_ALL"] = "C.UTF-8"
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 NODE = "/nodes/localhost"
 WAIT = 45                 # so lange wartet ein Aufruf, danach läuft der Auftrag im Hintergrund weiter
 MAX_OUTPUT = 30_000
@@ -414,8 +414,9 @@ def speicher_anlegen(platte, name="backup"):
         raise Refused(f"Einen Speicher namens {name} gibt es schon.")
     say(f"Richte {platte} ({disk['modell']}) ein")
     # Proxmox prüft selbst auch noch einmal, dass die Platte unbenutzt ist
-    run("pvesh", "create", f"{NODE}/disks/directory", "--device", platte, "--name", name, "--filesystem", "ext4",
-        "--add_storage", 1)
+    # Hier zählt der echte Name: Proxmox trägt ihn beim Speicher ein, mit „localhost“ bliebe der ausgeschaltet
+    run("pvesh", "create", f"/nodes/{os.uname().nodename}/disks/directory", "--device", platte, "--name", name,
+        "--filesystem", "ext4", "--add_storage", 1)
     for _ in range(30):
         store = next((s for s in api(f"{NODE}/storage") if s["storage"] == name and s.get("active")), None)
         if store:
